@@ -415,7 +415,8 @@ async def campaign_detail(request: Request, campaign_id: int) -> Response:
                                    for a in market.applications_for_creator(creator["id"])))
     return render(request, "campaign_detail.html", campaign=campaign, owner=owner,
                   applications=market.applications_for_campaign(campaign_id) if owner else [],
-                  creator=creator, applied=applied)
+                  creator=creator, applied=applied,
+                  error=request.query_params.get("error", ""))
 
 
 @router.post("/app/campaigns/{campaign_id}/apply")
@@ -432,7 +433,7 @@ async def campaign_apply(request: Request, campaign_id: int) -> Response:
             market.apply(campaign_id, creator["id"], str(form.get("message", "")))
             market.audit(user["id"], "application_submitted", "campaign", campaign_id)
         except ValueError:
-            pass
+            return go(f"/app/campaigns/{campaign_id}?error=apply")
     return go(f"/app/campaigns/{campaign_id}")
 
 
@@ -456,8 +457,11 @@ async def application_decide(request: Request, app_id: int) -> Response:
         except ValueError:
             agreed = campaign["budget_cents"]
         if decision in ("ACCEPTED", "REJECTED"):
-            market.decide_application(app_id, decision, agreed or campaign["budget_cents"])
-            market.audit(user["id"], f"application_{decision.lower()}", "application", app_id)
+            try:
+                market.decide_application(app_id, decision, agreed or campaign["budget_cents"])
+                market.audit(user["id"], f"application_{decision.lower()}", "application", app_id)
+            except ValueError:
+                return go(f"/app/campaigns/{campaign['id']}?error=decision")
     return go(f"/app/campaigns/{campaign['id']}")
 
 
@@ -502,6 +506,10 @@ async def deliverable_approve(request: Request, deliverable_id: int) -> Response
     user = current_user(request)
     if user is None or user["role"] != "brand":
         return go("/login")
+    brand = market.brand_by_user(user["id"])
+    deliverable = market.deliverable(deliverable_id)
+    if brand is None or deliverable is None or deliverable["brand_id"] != brand["id"]:
+        return go("/app/")
     form = await request.form()
     if _check_csrf(request, form):
         market.approve_deliverable(deliverable_id)
@@ -538,6 +546,10 @@ async def attribution_set(request: Request, collab_id: int) -> Response:
     user = current_user(request)
     if user is None or user["role"] != "brand":
         return go("/login")
+    brand = market.brand_by_user(user["id"])
+    collab = market.collaboration(collab_id)
+    if brand is None or collab is None or collab["brand_id"] != brand["id"]:
+        return go("/app/")
     form = await request.form()
     if _check_csrf(request, form):
         try:
@@ -1393,262 +1405,6 @@ async def razorpay_webhook(request: Request) -> Response:
     elif order_id and name == "payment.failed":
         billing.mark_failed(order_id, payment.get("error_description", "failed"))
     return JSONResponse({"status": "ok"})
-
-
-@router.get("/app/instagram", response_class=HTMLResponse)
-async def instagram_page(request: Request) -> Response:
-    user = current_user(request)
-    if user is None:
-        return go("/login")
-    kind, owner_id = _owner(user)
-    web = _web()
-    account = social.account(kind, owner_id) if owner_id else None
-    return render(request, "instagram.html", account=account,
-                  configured=bool(web.settings.meta_app_id and web.settings.meta_app_secret),
-                  coverage=evidence.coverage(kind, owner_id) if owner_id else {},
-                  profile_ready=bool(owner_id), error="")
-
-
-@router.get("/app/instagram/connect")
-async def instagram_connect(request: Request) -> Response:
-    user = current_user(request)
-    if user is None:
-        return go("/login")
-    kind, owner_id = _owner(user)
-    if not owner_id:
-        return go("/app/instagram")
-    web = _web()
-    if not (web.settings.meta_app_id and web.settings.meta_app_secret):
-        return render(request, "instagram.html", account=None, configured=False,
-                      coverage={}, profile_ready=True,
-                      error="Instagram is not configured on this deployment. "
-                            "META_APP_ID and META_APP_SECRET are missing.")
-    if key_is_default():
-        return render(request, "instagram.html", account=None, configured=False,
-                      coverage={}, profile_ready=True,
-                      error="Token encryption key is not configured. Set TOKEN_ENCRYPTION_KEY "
-                            "before connecting accounts.")
-    state = social.start_state(kind, owner_id)
-    redirect_uri = str(request.url_for("instagram_callback"))
-    return RedirectResponse(authorize_url(web.settings.meta_app_id, redirect_uri, state),
-                            status_code=303)
-
-
-@router.get("/app/instagram/callback", name="instagram_callback", response_class=HTMLResponse)
-async def instagram_callback(request: Request, code: str = "", state: str = "",
-                             error: str = "") -> Response:
-    user = current_user(request)
-    if user is None:
-        return go("/login")
-    if error:
-        return render(request, "instagram.html", account=None, configured=True, coverage={},
-                      profile_ready=True, error=f"Instagram returned: {error}")
-    pending = social.consume_state(state)
-    if pending is None or not code:
-        return render(request, "instagram.html", account=None, configured=True, coverage={},
-                      profile_ready=True, error="This connection link expired. Please try again.")
-    kind, owner_id = _owner(user)
-    if (pending["owner_type"], int(pending["owner_id"])) != (kind, int(owner_id)):
-        market.audit(user["id"], "oauth_state_mismatch", "social_account", None,
-                     {"state_owner_type": pending["owner_type"]})
-        return render(request, "instagram.html", account=None, configured=True, coverage={},
-                      profile_ready=True,
-                      error="This connection link belongs to a different account.", status=403)
-    web = _web()
-    import httpx
-    try:
-        with httpx.Client(timeout=30) as client:
-            token_body = exchange_code(client, web.settings.meta_app_id,
-                                       web.settings.meta_app_secret,
-                                       str(request.url_for("instagram_callback")), code)
-            short = token_body["access_token"]
-            try:
-                long_body = long_lived_token(client, web.settings.meta_app_secret, short)
-                token, expires_in = long_body["access_token"], long_body.get("expires_in")
-            except InstagramError:
-                token, expires_in = short, None
-            result = sync_account(client, token, evidence, pending["owner_type"],
-                                  pending["owner_id"])
-            profile = result.get("profile", {})
-            account = social.connect(
-                pending["owner_type"], pending["owner_id"],
-                str(profile.get("user_id") or token_body.get("user_id", "")),
-                str(profile.get("username", "")), str(profile.get("account_type", "PROFESSIONAL")),
-                token, "instagram_business_basic,instagram_business_manage_insights",
-                int(time.time()) + int(expires_in) if expires_in else None)
-            social.mark_sync(account["id"], "OK")
-    except (InstagramError, KeyError, httpx.HTTPError) as exc:
-        return render(request, "instagram.html", account=None, configured=True, coverage={},
-                      profile_ready=True, error=f"Connection failed: {exc}")
-    market.audit(user["id"], "instagram_connected", "social_account", account["id"])
-    return go("/app/instagram")
-
-
-@router.post("/app/instagram/sync")
-async def instagram_sync(request: Request) -> Response:
-    user = current_user(request)
-    if user is None:
-        return go("/login")
-    kind, owner_id = _owner(user)
-    form = await request.form()
-    account = social.account(kind, owner_id) if owner_id else None
-    if account is None or not _check_csrf(request, form):
-        return go("/app/instagram")
-    try:
-        result = sync_one(account)
-        market.audit(user["id"], "instagram_synced", "social_account", account["id"],
-                     {"metrics": result["metrics"]})
-    except InstagramError as exc:
-        hint = "Instagram rate limit reached; try again later." if exc.rate_limited else str(exc)
-        return render(request, "instagram.html", account=social.account(kind, owner_id),
-                      configured=True, coverage=evidence.coverage(kind, owner_id),
-                      profile_ready=True, error=f"Sync failed: {hint}")
-    return go("/app/instagram")
-
-
-@router.post("/app/instagram/disconnect")
-async def instagram_disconnect(request: Request) -> Response:
-    user = current_user(request)
-    if user is None:
-        return go("/login")
-    kind, owner_id = _owner(user)
-    form = await request.form()
-    if owner_id and _check_csrf(request, form):
-        social.disconnect(kind, owner_id)
-        market.audit(user["id"], "instagram_disconnected", "social_account", None)
-    return go("/app/instagram")
-
-
-@router.get("/app/ai", response_class=HTMLResponse)
-async def ai_page(request: Request) -> Response:
-    user = current_user(request)
-    if user is None:
-        return go("/login")
-    kind, owner_id = _owner(user)
-    plan = billing.current(kind, owner_id) if owner_id else None
-    question = request.query_params.get("q", "")[:500]
-    return render(request, "ai.html", answer=None, question=question, role=kind, plan=plan,
-                  llm_enabled=LLM().enabled,
-                  remaining=(plan["limits"]["ai_questions_per_day"]
-                             - billing.used(kind, owner_id, "ai_questions_per_day"))
-                  if plan else 0)
-
-
-@router.post("/app/ai")
-async def ai_ask(request: Request) -> Response:
-    user = current_user(request)
-    if user is None:
-        return go("/login")
-    form = await request.form()
-    kind, owner_id = _owner(user)
-    question = str(form.get("question", "")).strip()[:500]
-    plan = billing.current(kind, owner_id) if owner_id else None
-    if not _check_csrf(request, form) or not question:
-        return go("/app/ai")
-    if not owner_id:
-        return render(request, "ai.html", answer=None, question=question, role=kind,
-                      plan=plan, llm_enabled=LLM().enabled, remaining=0)
-    if not billing.consume(kind, owner_id, "ai_questions_per_day"):
-        return render(request, "ai.html", answer={
-            "answer": "You have reached today's question limit for your plan. "
-                      "Upgrade to continue, or come back tomorrow.",
-            "mode": "limit", "evidence": ""}, question=question, role=kind, plan=plan,
-            llm_enabled=LLM().enabled, remaining=0)
-    tools = Tools(evidence, market, kind, owner_id)
-    result = ask(question, kind, tools)
-    market.audit(user["id"], "ai_question", "ai", None, {"mode": result["mode"]})
-    return render(request, "ai.html", answer=result, question=question, role=kind, plan=plan,
-                  llm_enabled=LLM().enabled,
-                  remaining=plan["limits"]["ai_questions_per_day"]
-                  - billing.used(kind, owner_id, "ai_questions_per_day"))
-
-
-@router.get("/app/matches", response_class=HTMLResponse)
-async def matches_page(request: Request) -> Response:
-    user = current_user(request)
-    if user is None or user["role"] != "brand":
-        return go("/login")
-    brand = market.brand_by_user(user["id"])
-    if brand is None:
-        return go("/app/brand/profile")
-    campaign = None
-    campaign_id = request.query_params.get("campaign")
-    if campaign_id and campaign_id.isdigit():
-        campaign = market.campaign(int(campaign_id))
-    matches = match_creators(market, evidence, brand, campaign)
-    return render(request, "matches.html", matches=matches, brand=brand, campaign=campaign,
-                  campaigns=market.campaigns_for_brand(brand["id"]))
-
-
-@router.get("/app/growth", response_class=HTMLResponse)
-async def growth_page(request: Request) -> Response:
-    user = current_user(request)
-    if user is None:
-        return go("/login")
-    kind, owner_id = _owner(user)
-    if not owner_id:
-        return go("/app/")
-    metrics = ("followers", "reach", "impressions", "profile_views")
-    series = {m: evidence.series(kind, owner_id, m, 180) for m in metrics}
-    changes = {m: evidence.change(kind, owner_id, m, 30) for m in metrics}
-    followers = [{"captured_at": p["captured_on"], "followers": p["value"]}
-                 for p in series["followers"]]
-    return render(request, "growth.html", series=series, changes=changes,
-                  coverage=evidence.coverage(kind, owner_id), kind=kind,
-                  audience=audience_report(evidence, kind, owner_id),
-                  content=content_report(evidence, kind, owner_id),
-                  advice=recommendations(evidence, kind, owner_id),
-                  graph=build_graph(followers, []))
-
-
-def subscription_context(kind: str, owner_id: int) -> dict[str, Any]:
-    options = {name: cfg for name, cfg in PLANS.items() if cfg["audience"] == kind}
-    mandate_plans: dict[str, bool] = {}
-    for name, cfg in options.items():
-        if cfg["price_inr"] > 0 and gateway.configured():
-            try:
-                mandate_plans[name] = bool(gateway.plan_id_for(name))
-            except gateway.GatewayError:
-                mandate_plans[name] = False
-    return {
-        "plan": billing.current(kind, owner_id) if owner_id else None,
-        "options": options,
-        "kind": kind,
-        "orders": billing.orders_for(kind, owner_id) if owner_id else [],
-        "gateway_ready": gateway.configured(),
-        "used": billing.used(kind, owner_id, "ai_questions_per_day") if owner_id else 0,
-        "mandate": billing.mandate(kind, owner_id) if owner_id else None,
-        "mandate_plans": mandate_plans,
-    }
-
-
-@router.get("/app/subscription", response_class=HTMLResponse)
-async def subscription_page(request: Request) -> Response:
-    user = current_user(request)
-    if user is None:
-        return go("/login")
-    kind, owner_id = _owner(user)
-    plan = billing.current(kind, owner_id) if owner_id else None
-    options = {name: cfg for name, cfg in PLANS.items() if cfg["audience"] == kind}
-    return render(request, "subscription.html", error="",
-                  **subscription_context(kind, owner_id))
-
-
-@router.post("/app/subscription")
-async def subscription_change(request: Request) -> Response:
-    user = current_user(request)
-    if user is None:
-        return go("/login")
-    form = await request.form()
-    kind, owner_id = _owner(user)
-    plan_name = str(form.get("plan", ""))
-    if owner_id and _check_csrf(request, form):
-        try:
-            billing.assign(kind, owner_id, plan_name)
-            market.audit(user["id"], "plan_changed", "subscription", owner_id, {"plan": plan_name})
-        except ValueError:
-            pass
-    return go("/app/subscription")
 
 
 @router.get("/app/competitors", response_class=HTMLResponse)

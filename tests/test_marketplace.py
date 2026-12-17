@@ -29,6 +29,20 @@ class StoreTests(unittest.TestCase):
         self.accounts.close()
         self._tmp.cleanup()
 
+    def _seed_campaign(self, budget_cents: int = 100000) -> tuple[dict, dict, dict]:
+        brand_user = self.accounts.create_user("brand@example.com", "password123", "brand", "B")
+        creator_user = self.accounts.create_user("creator@example.com", "password123",
+                                                 "creator", "C")
+        brand = self.market.upsert_brand(brand_user["id"], brand_name="Brand")
+        creator = self.market.upsert_creator(creator_user["id"], ig_username="alpha",
+                                             display_name="Alpha", category="Beauty",
+                                             followers=1000)
+        campaign = self.market.create_campaign(brand["id"], title="T", description="D",
+                                               category="Beauty", budget_cents=budget_cents,
+                                               deliverables="1 reel", starts_at="2026-01-01",
+                                               ends_at="2026-02-01")
+        return brand, creator, campaign
+
     def test_password_is_hashed_and_authenticates(self) -> None:
         user = self.accounts.create_user("a@example.com", "password123", "creator", "A")
         self.assertNotIn("password123", user["password_hash"])
@@ -100,6 +114,50 @@ class StoreTests(unittest.TestCase):
         summary = self.market.payment_state(collab["agreed_cents"],
                                             self.market.payments(collab["id"]))
         self.assertEqual(summary["state"], "PAID")
+
+    def test_apply_requires_open_campaign(self) -> None:
+        _, creator, campaign = self._seed_campaign()
+        self.market.set_campaign_status(campaign["id"], "CLOSED")
+        with self.assertRaises(ValueError):
+            self.market.apply(campaign["id"], creator["id"], "hi")
+
+    def test_application_decision_cannot_be_reversed(self) -> None:
+        _, creator, campaign = self._seed_campaign()
+        application = self.market.apply(campaign["id"], creator["id"], "hi")
+        self.market.decide_application(application["id"], "ACCEPTED", 5000)
+        self.assertEqual(
+            self.market.decide_application(application["id"], "ACCEPTED", 5000)["status"],
+            "ACCEPTED",
+        )
+        with self.assertRaises(ValueError):
+            self.market.decide_application(application["id"], "REJECTED", 0)
+
+    def test_payment_kind_status_and_refund_cap(self) -> None:
+        _, creator, campaign = self._seed_campaign()
+        application = self.market.apply(campaign["id"], creator["id"], "hi")
+        self.market.decide_application(application["id"], "ACCEPTED", 10000)
+        collab = self.market.collaborations_for_creator(creator["id"])[0]
+
+        self.market.add_payment(collab["id"], 6000, "advance", "PAID")
+        with self.assertRaises(ValueError):
+            self.market.add_payment(collab["id"], 1000, "refund", "PAID")
+        with self.assertRaises(ValueError):
+            self.market.add_payment(collab["id"], 1000, "advance", "REFUNDED")
+        with self.assertRaises(ValueError):
+            self.market.add_payment(collab["id"], 7000, "refund", "REFUNDED")
+        self.market.add_payment(collab["id"], 2000, "refund", "REFUNDED")
+        summary = self.market.payment_state(collab["agreed_cents"],
+                                            self.market.payments(collab["id"]))
+        self.assertEqual(summary["paid_cents"], 4000)
+        self.assertFalse(summary["over_refunded"])
+
+    def test_payment_state_flags_over_refund(self) -> None:
+        summary = self.market.payment_state(10000, [
+            {"amount_cents": 1000, "kind": "advance", "status": "PAID"},
+            {"amount_cents": 1500, "kind": "refund", "status": "REFUNDED"},
+        ])
+        self.assertTrue(summary["over_refunded"])
+        self.assertEqual(summary["paid_cents"], 0)
 
     def test_accepting_application_creates_collaboration_once(self) -> None:
         self.accounts.create_user("b@example.com", "password123", "brand", "B")
@@ -198,3 +256,58 @@ class HttpFlowTests(unittest.TestCase):
             webapp.market.creator_by_user(1)["id"] if False else 1)[0]["id"]
         response = outsider.get(f"/app/collaborations/{collab_id}", follow_redirects=False)
         self.assertEqual(response.status_code, 303)
+
+    def test_brand_cannot_mutate_another_brands_collaboration(self) -> None:
+        owner = TestClient(webapp._web().app)
+        outsider = TestClient(webapp._web().app)
+        creator = TestClient(webapp._web().app)
+        self._signup(owner, "owner-brand@example.com", "brand")
+        self._signup(outsider, "other-brand@example.com", "brand")
+        self._signup(creator, "owned-creator@example.com", "creator")
+        self._post(owner, "/app/brand/profile", "/app/brand/profile",
+                   {"brand_name": "Owner", "category": "Beauty"})
+        self._post(outsider, "/app/brand/profile", "/app/brand/profile",
+                   {"brand_name": "Outsider", "category": "Beauty"})
+        self._post(creator, "/app/creator/profile", "/app/creator/profile",
+                   {"ig_username": "owned", "display_name": "Owned", "category": "Beauty",
+                    "location": "Hyderabad", "followers": "5000", "engagement_rate": "4.2"})
+        self._post(owner, "/app/campaigns/new", "/app/campaigns/new",
+                   {"title": "Owned campaign", "description": "Reel", "category": "Beauty",
+                    "budget": "5000", "currency": "INR", "deliverables": "1 reel",
+                    "starts_at": "2026-02-01", "ends_at": "2026-02-28"})
+        owner_user = webapp.accounts.authenticate("owner-brand@example.com", "password123")
+        owner_brand = webapp.market.brand_by_user(owner_user["id"])
+        campaign = [c for c in webapp.market.campaigns_for_brand(owner_brand["id"])
+                    if c["title"] == "Owned campaign"][0]
+        creator_user = webapp.accounts.authenticate("owned-creator@example.com", "password123")
+        creator_profile = webapp.market.creator_by_user(creator_user["id"])
+        self._post(creator, f"/app/campaigns/{campaign['id']}/apply",
+                   f"/app/campaigns/{campaign['id']}", {"message": "pick me"})
+        application = [a for a in webapp.market.applications_for_campaign(campaign["id"])
+                       if a["creator_id"] == creator_profile["id"]][0]
+        self._post(owner, f"/app/applications/{application['id']}/decide",
+                   f"/app/campaigns/{campaign['id']}",
+                   {"decision": "ACCEPTED", "agreed": "1000"})
+        collab = [c for c in webapp.market.collaborations_for_creator(creator_profile["id"])
+                  if c["campaign_id"] == campaign["id"]][0]
+        self._post(creator, f"/app/collaborations/{collab['id']}/deliverable",
+                   f"/app/collaborations/{collab['id']}",
+                   {"url": "https://example.com/reel", "kind": "post"})
+        deliverable = webapp.market.deliverables(collab["id"])[0]
+
+        response = outsider.post(f"/app/deliverables/{deliverable['id']}/approve",
+                                 follow_redirects=False)
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(webapp.market.deliverable(deliverable["id"])["status"], "SUBMITTED")
+
+        response = outsider.post(f"/app/collaborations/{collab['id']}/attribution",
+                                 data={"followers": "999"}, follow_redirects=False)
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(webapp.market.collaboration(collab["id"])["attributed_followers"], 0)
+
+        self._post(owner, f"/app/deliverables/{deliverable['id']}/approve",
+                   f"/app/collaborations/{collab['id']}", {"next": "/app/"})
+        self.assertEqual(webapp.market.deliverable(deliverable["id"])["status"], "APPROVED")
+        self._post(owner, f"/app/collaborations/{collab['id']}/attribution",
+                   f"/app/collaborations/{collab['id']}", {"followers": "321"})
+        self.assertEqual(webapp.market.collaboration(collab["id"])["attributed_followers"], 321)

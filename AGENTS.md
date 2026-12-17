@@ -100,5 +100,13 @@ Console scripts are not on PATH here; always use `python -m`.
   as cards; keep the `<thead>` labels meaningful because they become the card
   field labels.
 - `MarketStore.add_payment` rejects non-positive amounts and any confirmed
-  payment that would push `paid - refunded` above `agreed_cents`. Keep refunds
-  outside that cap so a refund can still be recorded.
+  payment that would push `paid - refunded` above `agreed_cents`. Refunds must
+  use `kind=refund` with `status=REFUNDED` and cannot exceed net paid; see
+  `PAYMENT_STATUS_BY_KIND`.
+- `tests/test_routes.py` fails on duplicate `(path, method)` pairs. Keep it
+  green when adding routes.
+- Campaign applications are accepted only while the campaign status is `OPEN`.
+  Applications move out of `PENDING` once; repeating the same decision is
+  idempotent, changing it is rejected.
+- Deliverable approval and attribution are brand-owned operations: check
+  `campaign.brand_id` before mutating, not just the user role.

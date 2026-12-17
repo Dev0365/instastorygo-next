@@ -73,7 +73,7 @@ class AppTestCase(unittest.TestCase):
         self.assertIn("La curiosidad empieza aquí.", spanish.text)
 
     def test_landing_page_seo_urls(self) -> None:
-        base_url = "https://instastorygo.com"
+        base_url = main.settings.base_url
         language_codes = ("en", "es", "de", "fr", "it")
 
         for language in language_codes:

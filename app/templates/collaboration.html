@@ -14,7 +14,7 @@
 </div>
 
 {% if request.query_params.get('error') == 'payment' %}
-<div class="alert alert-error">{{ icon('alert', 15) }} Payment not recorded. Enter a positive amount within the remaining agreed balance.</div>
+<div class="alert alert-error">{{ icon('alert', 15) }} Payment not recorded. Use a positive amount, a valid kind/status pair, and stay within the remaining agreed balance. Refunds cannot exceed the net paid amount.</div>
 {% endif %}
 
 <div class="stat-grid">

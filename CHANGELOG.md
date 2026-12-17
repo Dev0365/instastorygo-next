@@ -1,5 +1,33 @@
 # Changelog
 
+## Unreleased — P0 marketplace hardening
+
+### Routing
+- Removed 11 duplicate `(path, method)` registrations in `app/webapp.py`; the
+  dead second `/app/subscription` handler bypassed payment.
+- Added `tests/test_routes.py` to fail on duplicate route registrations.
+
+### Authorization
+- Deliverable approval now verifies the deliverable belongs to a campaign
+  owned by the current brand.
+- Attribution updates now verify the collaboration belongs to the current
+  brand.
+- Added cross-tenant HTTP tests for both paths.
+
+### Marketplace invariants
+- Applications are rejected when the campaign is not `OPEN`.
+- Applications can leave `PENDING` once; repeating the same decision is
+  idempotent, changing it is rejected.
+- Agreed amounts must be positive and cannot exceed the campaign budget.
+- Payments now validate `kind`/`status` pairs, and refunds cannot exceed the
+  net paid amount. `payment_state` reports `over_refunded`.
+- Campaign detail shows a specific error for closed campaigns and invalid
+  decisions.
+
+### Tests
+- `239 tests, OK (25 skipped)` without requiring a production `BASE_URL`.
+- SEO URL test now uses the configured `BASE_URL`.
+
 ## Unreleased — second audit: verification honesty and missing features
 
 ### Test gating

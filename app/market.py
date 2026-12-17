@@ -126,6 +126,12 @@ CREATE TABLE IF NOT EXISTS audit (
 
 PAYMENT_KINDS = ("advance", "balance", "refund")
 PAYMENT_STATES = ("PENDING", "ADVANCE_PAID", "PARTIALLY_PAID", "PAID", "CANCELLED", "REFUNDED")
+PAYMENT_STATUS_BY_KIND = {
+    "advance": ("PENDING", "ADVANCE_PAID", "PARTIALLY_PAID", "PAID", "CANCELLED"),
+    "balance": ("PENDING", "ADVANCE_PAID", "PARTIALLY_PAID", "PAID", "CANCELLED"),
+    "refund": ("PENDING", "REFUNDED", "CANCELLED"),
+}
+PAID_STATUSES = ("ADVANCE_PAID", "PARTIALLY_PAID", "PAID")
 
 
 def _row(row: sqlite3.Row | None) -> dict[str, Any] | None:
@@ -285,6 +291,11 @@ class MarketStore:
             self._db.commit()
 
     def apply(self, campaign_id: int, creator_id: int, message: str = "") -> dict[str, Any]:
+        campaign = self.campaign(campaign_id)
+        if campaign is None:
+            raise ValueError("campaign not found")
+        if campaign["status"] != "OPEN":
+            raise ValueError("campaign is not open")
         with self._lock:
             try:
                 cur = self._db.execute(
@@ -316,13 +327,28 @@ class MarketStore:
         app = self.application(app_id)
         if app is None:
             raise ValueError("application not found")
+        if app["status"] != "PENDING":
+            if app["status"] == status:
+                return app
+            raise ValueError("application already decided")
+        campaign = self.campaign(app["campaign_id"])
+        if campaign is None:
+            raise ValueError("campaign not found")
+        if status == "ACCEPTED":
+            agreed_cents = int(agreed_cents)
+            if agreed_cents <= 0:
+                raise ValueError("agreed amount must be positive")
+            if agreed_cents > campaign["budget_cents"]:
+                raise ValueError("agreed amount exceeds campaign budget")
         with self._lock:
             self._db.execute("UPDATE applications SET status=? WHERE id=?", (status, app_id))
             if status == "ACCEPTED":
                 now = int(time.time())
                 self._db.execute(
-                    "INSERT OR IGNORE INTO collaborations(campaign_id, creator_id, agreed_cents,"
-                    " started_at, created_at) VALUES(?,?,?,?,?)",
+                    "INSERT INTO collaborations(campaign_id, creator_id, agreed_cents,"
+                    " started_at, created_at) VALUES(?,?,?,?,?)"
+                    " ON CONFLICT(campaign_id, creator_id) DO UPDATE SET"
+                    " agreed_cents=excluded.agreed_cents",
                     (app["campaign_id"], app["creator_id"], agreed_cents, now, now))
             self._db.commit()
         return self.application(app_id)  # type: ignore[return-value]
@@ -365,6 +391,13 @@ class MarketStore:
         return [dict(r) for r in self._db.execute(
             "SELECT * FROM deliverables WHERE collaboration_id=? ORDER BY id", (collab_id,)).fetchall()]
 
+    def deliverable(self, deliverable_id: int) -> dict[str, Any] | None:
+        return _row(self._db.execute(
+            "SELECT d.*, co.campaign_id, c.brand_id FROM deliverables d"
+            " JOIN collaborations co ON co.id=d.collaboration_id"
+            " JOIN campaigns c ON c.id=co.campaign_id WHERE d.id=?",
+            (deliverable_id,)).fetchone())
+
     def approve_deliverable(self, deliverable_id: int) -> None:
         with self._lock:
             self._db.execute("UPDATE deliverables SET status='APPROVED', approved_at=? WHERE id=?",
@@ -377,21 +410,26 @@ class MarketStore:
             raise ValueError("invalid payment kind")
         if status not in PAYMENT_STATES:
             raise ValueError("invalid payment status")
+        if status not in PAYMENT_STATUS_BY_KIND[kind]:
+            raise ValueError("invalid payment kind/status combination")
         amount_cents = int(amount_cents)
         if amount_cents <= 0:
             raise ValueError("invalid payment amount")
         with self._lock:
-            if status in ("ADVANCE_PAID", "PAID", "PARTIALLY_PAID"):
-                collab = self._db.execute(
-                    "SELECT agreed_cents FROM collaborations WHERE id=?", (collab_id,)).fetchone()
-                if collab is None:
-                    raise ValueError("unknown collaboration")
-                paid = self._db.execute(
-                    "SELECT COALESCE(SUM(amount_cents),0) FROM payments WHERE collaboration_id=?"
-                    " AND status IN ('ADVANCE_PAID','PAID','PARTIALLY_PAID')", (collab_id,)).fetchone()[0]
-                refunded = self._db.execute(
-                    "SELECT COALESCE(SUM(amount_cents),0) FROM payments WHERE collaboration_id=?"
-                    " AND status='REFUNDED'", (collab_id,)).fetchone()[0]
+            collab = self._db.execute(
+                "SELECT agreed_cents FROM collaborations WHERE id=?", (collab_id,)).fetchone()
+            if collab is None:
+                raise ValueError("unknown collaboration")
+            paid = self._db.execute(
+                "SELECT COALESCE(SUM(amount_cents),0) FROM payments WHERE collaboration_id=?"
+                " AND status IN ('ADVANCE_PAID','PAID','PARTIALLY_PAID')", (collab_id,)).fetchone()[0]
+            refunded = self._db.execute(
+                "SELECT COALESCE(SUM(amount_cents),0) FROM payments WHERE collaboration_id=?"
+                " AND status='REFUNDED'", (collab_id,)).fetchone()[0]
+            if kind == "refund" and status == "REFUNDED":
+                if amount_cents > paid - refunded:
+                    raise ValueError("refund exceeds net paid amount")
+            elif status in PAID_STATUSES:
                 if paid - refunded + amount_cents > collab["agreed_cents"]:
                     raise ValueError("payment exceeds agreed amount")
             self._db.execute(
@@ -424,10 +462,10 @@ class MarketStore:
 
     @staticmethod
     def payment_state(agreed_cents: int, rows: list[dict[str, Any]]) -> dict[str, Any]:
-        paid = sum(r["amount_cents"] for r in rows
-                   if r["status"] in ("ADVANCE_PAID", "PAID", "PARTIALLY_PAID"))
+        gross_paid = sum(r["amount_cents"] for r in rows if r["status"] in PAID_STATUSES)
         refunded = sum(r["amount_cents"] for r in rows if r["status"] == "REFUNDED")
-        paid = max(0, paid - refunded)
+        over_refunded = refunded > gross_paid
+        paid = max(0, gross_paid - refunded)
         if not rows or paid <= 0:
             state = "PENDING"
         elif paid >= agreed_cents and agreed_cents > 0:
@@ -436,7 +474,8 @@ class MarketStore:
             state = "ADVANCE_PAID" if paid < agreed_cents / 2 else "PARTIALLY_PAID"
         else:
             state = "PARTIALLY_PAID"
-        return {"state": state, "paid_cents": paid, "pending_cents": max(0, agreed_cents - paid)}
+        return {"state": state, "paid_cents": paid, "pending_cents": max(0, agreed_cents - paid),
+                "over_refunded": over_refunded}
 
     def toggle_shortlist(self, brand_id: int, creator_id: int) -> bool:
         with self._lock:

@@ -12,6 +12,7 @@
   </div>
   <div class="actions">{{ badge(campaign.status) }}</div>
 </div>
+{% if error %}<div class="alert alert-error">{{ icon('alert', 16) }}<span>{% if error == 'apply' %}This campaign is not accepting applications.{% elif error == 'decision' %}That application was already decided, or the agreed amount is invalid.{% else %}{{ error }}{% endif %}</span></div>{% endif %}
 
 <div class="stat-grid">
   <div class="stat"><div class="stat-top"><span class="stat-label">Budget</span><span class="stat-icon amber">{{ icon('wallet', 16) }}</span></div><div class="stat-value">₹{{ '{:,.0f}'.format(campaign.budget_cents / 100) }}</div><div class="stat-sub">{{ campaign.currency }} · campaign level</div></div>
@@ -30,6 +31,8 @@
     {% if creator %}
       {% if applied %}
       <div class="alert alert-success">{{ icon('check-circle', 16) }}<span>You have applied. The brand will review your profile and message.</span></div>
+      {% elif campaign.status != 'OPEN' %}
+      <div class="alert alert-warn">{{ icon('alert', 16) }}<span>This campaign is closed and is not accepting new applications.</span></div>
       {% else %}
       <section class="panel">
         <div class="panel-head"><h2>Apply to this campaign</h2><span class="muted" style="font-size:.76rem">The brand decides</span></div>
